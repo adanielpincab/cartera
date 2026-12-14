@@ -1,0 +1,28 @@
+ {
+  "types": {
+    "BUY": ["buy"],
+    "SELL": ["sell"],
+    "DIVIDEND": ["dividend"],
+    "DEPOSIT": ["deposit"],
+    "WITHDRAWAL": ["withdrawal"],
+    "FEE": ["fee"],
+    "INTEREST": ["interest"],
+    "CREDIT": ["credit"],
+    "TAX": ["tax"],
+    "TRANSFER_IN": ["transfer in"],
+    "TRANSFER_OUT": ["transfer out"],
+    "BONUS_BUY": ["bonus buy", "saveback"]
+  },
+  "columns": {
+    "date": ["date"],
+    "account": ["account", "accountname"],
+    "type": ["type", "activitytype"],
+    "symbol": ["symbol", "ticker"],
+    "qty": ["quantity", "qty", "shares"],
+    "unitPrice": ["unitprice", "price"],
+    "amount": ["amount"],
+    "fee": ["fee"],
+    "currency": ["currency"],
+    "notes": ["notes", "comment"]
+  }
+}

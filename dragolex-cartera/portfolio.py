@@ -7,12 +7,13 @@ import os
 import time
 import urllib.request
 
+import accounts as ACC
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
 FX_FILE = os.path.join(DATA, "fx_eurusd.json")
 
 # Ajustes locales (no se publican): data/config.json
-# {"coste_entrada": {"SIMBOLO|YYYY-MM-DD": importe_eur}, "alias_cuenta": {"NombreWF": "NombreVisible"}}
+# {"coste_entrada": {"SIMBOLO|YYYY-MM-DD": importe_eur}, "alias_cuenta": {"NombreOriginal": "NombreVisible"}}
 def _config():
     try:
         with open(os.path.join(DATA, "config.json"), encoding="utf-8") as f:
@@ -56,7 +57,10 @@ def fx_map(target_days=2000):
 
 
 def load_ledger():
-    L = json.load(open(os.path.join(DATA, "ledger.json"), encoding="utf-8"))
+    p = os.path.join(DATA, "ledger.json")
+    L = {"activities": []}
+    if os.path.exists(p):
+        L = json.load(open(p, encoding="utf-8"))
     # apuntes metidos a mano: viven aparte para que reimportar no los borre
     p = os.path.join(DATA, "manual.json")
     if os.path.exists(p):
@@ -97,6 +101,252 @@ def del_manual(act_id):
     return len(data["activities"]) < antes
 
 
+# ---------------------------------------------------------------- import CSV
+TIPOS = {"BUY", "SELL", "DIVIDEND", "DEPOSIT", "WITHDRAWAL", "FEE", "INTEREST",
+         "CREDIT", "TAX", "TRANSFER_IN", "TRANSFER_OUT", "BONUS_BUY"}
+# tipos que solo existen al importar: se convierten en varios movimientos del ledger
+#   BONUS_BUY (saveback, acciones regaladas): CREDIT por el importe + BUY del activo,
+#   así la liquidez no cambia y el lote queda con su coste real
+TIPOS_IMPORT = {"BONUS_BUY"}
+CAMPOS = ("date", "account", "type", "symbol", "qty", "unitPrice", "amount", "fee", "currency", "notes")
+
+
+def _expandir(act):
+    """Convierte una actividad importada en los movimientos que guarda el ledger."""
+    if act["type"] not in TIPOS_IMPORT:
+        return [act]
+    compra = {**act, "type": "BUY"}
+    regalo = {**act, "type": "CREDIT", "symbol": None, "qty": None, "unitPrice": None, "fee": None,
+              "amount": round((act["amount"] or 0) + (act["fee"] or 0), 6),
+              "notes": " · ".join(x for x in ("compra regalada " + (act["symbol"] or ""), act["notes"]) if x)}
+    return [regalo, compra]
+
+
+def _norm(s):
+    """minúsculas, sin acentos ni espacios extremos: 'Comisión ' -> 'comision'"""
+    import unicodedata
+    s = unicodedata.normalize("NFKD", (s or "").strip().lower())
+    return "".join(c for c in s if not unicodedata.combining(c))
+
+
+def _cargar_i18n():
+    """Alias de tipos y columnas del CSV, sacados de i18n/*.json (types y columns)."""
+    # el nombre interno siempre vale, aunque no haya i18n
+    alias_tipos = {_norm(t): t for t in TIPOS}
+    columnas = {c: [_norm(c)] for c in CAMPOS}
+    carpeta = os.path.join(BASE, "i18n")
+    for nombre in sorted(os.listdir(carpeta)) if os.path.isdir(carpeta) else []:
+        if not nombre.endswith(".json"):
+            continue
+        with open(os.path.join(carpeta, nombre), encoding="utf-8") as f:
+            tr = json.load(f)
+        for tipo, alias in tr.get("types", {}).items():
+            for a in alias:
+                alias_tipos[_norm(a)] = tipo
+        for campo, alias in tr.get("columns", {}).items():
+            columnas.setdefault(campo, []).extend(_norm(a) for a in alias)
+    return alias_tipos, columnas
+
+
+ALIAS_TIPOS, COLUMNAS = _cargar_i18n()
+
+
+def _num(s):
+    orig = s
+    s = (s or "").strip().replace(" ", "").replace("€", "").replace("$", "")
+    if not s:
+        return None
+    if "," in s and "." in s:
+        # el separador que va último es el decimal
+        s = s.replace(".", "").replace(",", ".") if s.rfind(",") > s.rfind(".") else s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        raise ValueError(f"número no válido '{orig}'") from None
+
+
+def _fecha(s):
+    s = (s or "").strip()[:10]
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"):
+        try:
+            return time.strftime("%Y-%m-%d", time.strptime(s, fmt))
+        except ValueError:
+            pass
+    raise ValueError(f"fecha no válida '{s}'")
+
+
+IMPORT_MAP = os.path.join(DATA, "import_map.json")
+
+
+def _leer_csv(text):
+    import csv
+    import io
+    text = (text or "").lstrip("\ufeff")
+    try:
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t")
+    except csv.Error:
+        dialect = csv.excel
+    reader = csv.DictReader(io.StringIO(text), dialect=dialect)
+    return [h for h in (reader.fieldnames or []) if h is not None], list(reader)
+
+
+def _actividad(v, cuenta):
+    """Convierte los valores de una fila (ya con el tipo interno) en una actividad; ValueError si no cuadra."""
+    t = v["type"]
+    qty, px, amount = _num(v["qty"]), _num(v["unitPrice"]), _num(v["amount"])
+    sym = v["symbol"].upper() or None
+    if t in ("BUY", "SELL", "BONUS_BUY"):
+        if not sym:
+            raise ValueError("compra/venta sin activo")
+        if not qty:
+            raise ValueError("compra/venta sin cantidad")
+        if amount is None:
+            if px is None:
+                raise ValueError("compra/venta sin precio ni importe")
+            amount = abs(qty) * px
+    elif amount is None and not (t.startswith("TRANSFER") and qty) and t != "FEE":
+        raise ValueError("falta el importe")
+    return {"account": cuenta, "date": _fecha(v["date"]), "type": t, "rawType": v.get("rawType") or None, "symbol": sym,
+            "qty": abs(qty) if qty else None, "unitPrice": px,
+            "amount": abs(amount) if amount is not None else None, "fee": _num(v["fee"]),
+            "currency": (v["currency"] or "EUR").upper(), "notes": v["notes"] or None}
+
+
+def parse_csv(text, accounts=None, columns=None, types=None, overrides=None):
+    """Analiza el CSV sin guardar nada.
+
+    accounts: {cuenta del CSV ("" = sin cuenta): cuenta de la app o "SKIP"},
+    columns: {campo: cabecera del CSV o ""}, types: {valor del CSV: TIPO o "SKIP"},
+    overrides: {línea: {campo: valor}} para corregir filas sueltas.
+    Si no se pasan, se usan los últimos mapeos guardados y la detección automática.
+    """
+    guardado = load_json("import_map.json", {}) or {}
+    accounts = {**(guardado.get("accounts") or {}), **(accounts or {})}
+    columns = {**(guardado.get("columns") or {}), **(columns or {})}
+    types = {**(guardado.get("types") or {}), **(types or {})}
+    overrides = overrides or {}
+    headers, filas = _leer_csv(text)
+    existentes = ACC.names()
+
+    cab = {_norm(h): h for h in headers}
+    col = {}
+    for campo in CAMPOS:
+        elegido = columns.get(campo)
+        if elegido is not None and (elegido == "" or elegido in headers):
+            col[campo] = elegido or None
+        else:
+            col[campo] = next((cab[a] for a in COLUMNAS.get(campo, []) if a in cab), None)
+
+    def tipo_de(raw):
+        if raw in types and (types[raw] in TIPOS or types[raw] == "SKIP"):
+            return types[raw], False
+        t = ALIAS_TIPOS.get(_norm(raw)) or raw.strip().upper().replace(" ", "_")
+        return (t, True) if t in TIPOS else (None, True)
+
+    def cuenta_de(raw):
+        if raw in accounts and (accounts[raw] in existentes or accounts[raw] == "SKIP"):
+            return accounts[raw], False
+        c = ACC.find(raw) if raw else None
+        return (c["name"] if c else None), True
+
+    res_tipos, res_cuentas, filas_out, acts, validas = {}, {}, [], [], 0
+    for n, row in enumerate(filas, start=2):
+        raw = {h: (row.get(h) or "").strip() for h in headers}
+        v = {c: (raw.get(col[c]) or "") if col[c] else "" for c in CAMPOS}
+        v.update({k: str(x) for k, x in (overrides.get(str(n)) or {}).items() if k in CAMPOS})
+        if not any(raw.values()) and str(n) not in overrides:
+            continue
+        info = res_tipos.setdefault(v["type"], {"value": v["type"], "count": 0})
+        info["count"] += 1
+        t, auto = tipo_de(v["type"])
+        info["type"], info["auto"] = t, auto
+        cinfo = res_cuentas.setdefault(v["account"], {"value": v["account"], "count": 0})
+        cinfo["count"] += 1
+        cuenta, cauto = cuenta_de(v["account"])
+        cinfo["account"], cinfo["auto"] = cuenta, cauto
+        if (overrides.get(str(n)) or {}).get("_skip") or cuenta == "SKIP":
+            t = "SKIP"
+        fila = {"line": n, "raw": raw, "values": v, "type": t, "account": cuenta,
+                "error": None, "skipped": t == "SKIP"}
+        if t != "SKIP":
+            try:
+                if not col["date"] and not v["date"]:
+                    raise ValueError("falta la fecha")
+                if t is None:
+                    raise ValueError(f"tipo desconocido '{v['type']}'")
+                # sin cuenta asignada no es error de la fila: se resuelve una vez en el mapeo
+                acts += _expandir(_actividad({**v, "type": t, "rawType": v["type"]}, cuenta))
+                validas += 1
+            except ValueError as exc:
+                fila["error"] = str(exc)
+        filas_out.append(fila)
+
+    errores = [f for f in filas_out if f["error"]]
+    pendientes = [c for c in res_cuentas.values() if not c["account"]]
+    return {
+        "headers": headers, "columns": col,
+        "types": sorted(res_tipos.values(), key=lambda x: (x["type"] is not None, -x["count"])),
+        "accounts": sorted(res_cuentas.values(), key=lambda x: (x["account"] is not None, -x["count"])),
+        "known_types": sorted(TIPOS), "known_accounts": sorted(existentes), "fields": list(CAMPOS),
+        "rows": errores[:300] + [f for f in filas_out if not f["error"]][:5],
+        "counts": {"total": len(filas_out), "valid": validas, "errors": len(errores),
+                   "skipped": sum(f["skipped"] for f in filas_out),
+                   "unassigned": sum(c["count"] for c in pendientes)},
+        "activities": acts,
+    }
+
+
+def replace_imported(acts, source, dest=None):
+    """Sustituye en ledger.json lo importado antes en las cuentas de `acts`.
+
+    Las operaciones de otras cuentas y los apuntes manuales no se tocan."""
+    dest = dest or os.path.join(DATA, "ledger.json")
+    previo = {"activities": []}
+    if os.path.exists(dest):
+        with open(dest, encoding="utf-8") as f:
+            previo = json.load(f)
+    afectadas = {a["account"] for a in acts}
+    resto = [a for a in previo.get("activities", []) if a.get("account") not in afectadas]
+    todas = sorted(resto + acts, key=lambda x: ((x.get("date") or ""), x.get("account") or ""))
+    with open(dest, "w", encoding="utf-8") as f:
+        json.dump({"imported_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "source": source,
+                   "activities": todas}, f, ensure_ascii=False, indent=1)
+    return sorted(afectadas)
+
+
+def import_csv(text, accounts=None, columns=None, types=None, overrides=None,
+               only_valid=False, dest=None):
+    """Importa el CSV. Sustituye lo importado antes en las cuentas afectadas.
+
+    Con only_valid se importan las filas correctas y se descartan las que tienen error.
+    Devuelve el análisis (sin la lista de actividades)."""
+    import uuid
+    res = parse_csv(text, accounts, columns, types, overrides)
+    acts = res.pop("activities")
+    c = res["counts"]
+    if c["unassigned"]:
+        raise ValueError(f"asigna una cuenta a las {c['unassigned']} filas que no la tienen")
+    if c["errors"] and not only_valid:
+        raise ValueError(f"{c['errors']} filas con error")
+    if not acts:
+        raise ValueError("no hay operaciones válidas que importar")
+    for a in acts:
+        a["id"] = "c-" + uuid.uuid4().hex[:12]
+    res["replaced_accounts"] = replace_imported(acts, "csv", dest)
+    # recordar los mapeos para la próxima importación
+    guardado = load_json("import_map.json", {}) or {}
+    tipos = {**(guardado.get("types") or {}),
+             **{t["value"]: t["type"] for t in res["types"] if t["type"] and not t["auto"]}}
+    cuentas = {**(guardado.get("accounts") or {}),
+               **{x["value"]: x["account"] for x in res["accounts"] if x["account"] and not x["auto"]}}
+    with open(IMPORT_MAP, "w", encoding="utf-8") as f:
+        json.dump({"columns": {k: v or "" for k, v in res["columns"].items()},
+                   "types": tipos, "accounts": cuentas}, f, ensure_ascii=False, indent=1)
+    return res
+
+
 def load_json(name, default=None):
     p = os.path.join(DATA, name)
     if not os.path.exists(p):
@@ -108,6 +358,12 @@ def build(fx_now=None):
     """Devuelve posiciones, realizado y movimientos calculados desde el ledger."""
     L = load_ledger()
     acts = sorted(L["activities"], key=lambda x: (x["date"] or "", x["type"] or ""))
+    # nombre original del CSV por tipo interno, para movimientos antiguos sin
+    # rawType: solo si el mapeo de importación tiene un único valor para ese tipo
+    raw_map = {}
+    for raw, interno in ((load_json("import_map.json", {}) or {}).get("types", {}) or {}).items():
+        if interno in TIPOS:
+            raw_map.setdefault(interno, []).append(raw)
     rates = fx_map()
     days = sorted(rates)
 
@@ -147,6 +403,7 @@ def build(fx_now=None):
              "DIVIDEND": 1, "INTEREST": 1, "CREDIT": 1, "TAX": -1,
              "TRANSFER_IN": 1, "TRANSFER_OUT": -1}
     movs = []
+    eventos = []
 
     for a in acts:
         t, sym = a["type"], a["symbol"]
@@ -201,15 +458,36 @@ def build(fx_now=None):
                         lotes[sym].pop(0)
                 cuentas[sym][acc] -= q
 
-        if amt_eur is not None and t in SIGNO:
-            cash_acc[acc] += SIGNO[t] * amt_eur
+        dcash = 0.0
+        if t in SIGNO and not (t.startswith("TRANSFER") and sym and q):
+            # los traspasos de valores mueven títulos, no dinero
+            if t == "FEE":
+                dcash = -(abs(amt_eur or 0.0) or fee_eur)
+            else:
+                dcash = SIGNO[t] * (amt_eur or 0.0) - fee_eur
+            cash_acc[acc] += dcash
+
+        # evolución diaria (history.py): cambio de títulos, de caja y de lo aportado.
+        # efectivo externo: DEPOSIT/CREDIT entran, WITHDRAWAL sale; el CREDIT de una
+        # compra regalada es interno (financia la BUY pareja en _expandir), no cuenta
+        contrib = {"DEPOSIT": 1, "CREDIT": 1, "WITHDRAWAL": -1}.get(t, 0) * (amt_eur or 0.0)
+        if t == "CREDIT" and (a["notes"] or "").startswith("compra regalada"):
+            contrib = 0.0
+        dq = {"BUY": q, "SELL": -(q or 0), "TRANSFER_IN": q,
+              "TRANSFER_OUT": -(q or 0)}.get(t) if sym and q else None
+        eventos.append({
+            "date": (a["date"] or "")[:10], "symbol": sym if dq else None, "dq": dq or 0.0,
+            "dcash": dcash,
+            "contrib": contrib,
+            "price": a["unitPrice"], "ccy": a["currency"],
+        })
 
         if t == "DIVIDEND":
             # rentas: van aparte del resultado de ventas, no se mezclan
             rentas_year[year] += amt_eur or 0.0
 
         movs.append({
-            "date": a["date"], "type": t, "symbol": sym, "account": acc,
+            "date": a["date"], "type": t, "raw_type": a.get("rawType") or (raw_map.get(t, [None])[0] if len(raw_map.get(t, [])) == 1 else None), "symbol": sym, "account": acc,
             "qty": q, "price": a["unitPrice"], "amount_eur": round(amt_eur, 2) if amt_eur is not None else None,
             "ccy": a["currency"], "fee_eur": round(fee_eur, 2) if fee_eur else None,
             "notes": a["notes"],
@@ -226,7 +504,7 @@ def build(fx_now=None):
     return {"positions": pos, "realized": dict(realizado), "realized_year": dict(realizado_year),
             "movs": movs, "fx_now": fx_now, "accounts": L.get("accounts", {}),
             "sin_coste": sin_coste, "rentas_year": dict(rentas_year),
-            "cash_derived": dict(cash_acc)}
+            "cash_derived": dict(cash_acc), "events": eventos}
 
 
 if __name__ == "__main__":
@@ -241,164 +519,3 @@ if __name__ == "__main__":
     print("ventas sin coste:", len(b["sin_coste"]))
     for v in b["sin_coste"][:10]:
         print("   ", v)
-
-
-# ---------------------------------------------------------------- caja
-def refresh_cash(mcp_url, token, dest=None):
-    """Actualiza cash.json con los saldos reales del MCP. Devuelve n cuentas."""
-    import json as _json
-    import urllib.request as _u
-    dest = dest or os.path.join(DATA, "cash.json")
-    sid = {}
-
-    def post(payload, session=None):
-        req = _u.Request(mcp_url, data=_json.dumps(payload).encode(), method="POST")
-        req.add_header("Content-Type", "application/json")
-        req.add_header("Accept", "application/json, text/event-stream")
-        if token:
-            req.add_header("Authorization", f"Bearer {token}")
-        if session:
-            req.add_header("Mcp-Session-Id", session)
-        with _u.urlopen(req, timeout=30) as r:
-            raw = r.read().decode()
-            ns = r.headers.get("Mcp-Session-Id")
-        obj = None
-        for line in raw.splitlines():
-            line = line.strip()
-            if line.startswith("data:"):
-                line = line[5:].strip()
-            if line.startswith("{"):
-                try:
-                    obj = _json.loads(line)
-                except _json.JSONDecodeError:
-                    continue
-        return obj, ns
-
-    def rpc(method, params, _id=None):
-        obj, _ = post({"jsonrpc": "2.0", "id": _id or 2, "method": method, "params": params}, sid.get("id"))
-        if obj is None:
-            raise RuntimeError("respuesta vacía")
-        if "error" in obj:
-            raise RuntimeError(str(obj["error"]))
-        return obj["result"]
-
-    obj, s0 = post({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                    "params": {"protocolVersion": "2024-11-05", "capabilities": {},
-                               "clientInfo": {"name": "cartera", "version": "1.0"}}})
-    sid["id"] = s0
-    post({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid.get("id"))
-    res = rpc("tools/call", {"name": "get_cash_balances", "arguments": {}})
-    if isinstance(res, dict) and "structuredContent" in res:
-        cb = res["structuredContent"]
-    else:
-        txt = "".join(c.get("text", "") for c in res.get("content", []))
-        cb = _json.loads(txt)
-
-    def ccy_real(c):
-        saldos = [b for b in c.get("balances", []) if abs(b.get("amount") or 0) > 0.01]
-        return saldos[0]["currency"] if saldos else c.get("accountCurrency")
-
-    cash = [{"account": c.get("accountName"), "ccy": ccy_real(c),
-             "amount": round(c.get("totalAccountCurrency") or 0, 2),
-             "eur": round(c.get("totalBaseCurrency") or 0, 2)}
-            for c in cb.get("accounts", []) if abs(c.get("totalBaseCurrency") or 0) > 0.01]
-    _json.dump({"accounts": cash}, open(dest, "w"), ensure_ascii=False, indent=1)
-    return len(cash)
-
-
-# ---------------------------------------------------------------- import MCP
-def wf_export(mcp_url, token, dest=None):
-    """Descarga todas las actividades del MCP de Wealthfolio y escribe ledger.json."""
-    import json as _json
-    import urllib.request as _u
-    dest = dest or os.path.join(DATA, "ledger.json")
-    sid = {}
-
-    def post(payload, session=None):
-        req = _u.Request(mcp_url, data=_json.dumps(payload).encode(), method="POST")
-        req.add_header("Content-Type", "application/json")
-        req.add_header("Accept", "application/json, text/event-stream")
-        if token:
-            req.add_header("Authorization", f"Bearer {token}")
-        if session:
-            req.add_header("Mcp-Session-Id", session)
-        with _u.urlopen(req, timeout=60) as r:
-            raw = r.read().decode()
-            new_sid = r.headers.get("Mcp-Session-Id")
-        obj = None
-        for line in raw.splitlines():
-            line = line.strip()
-            if line.startswith("data:"):
-                line = line[5:].strip()
-            if line.startswith("{"):
-                try:
-                    obj = _json.loads(line)
-                except _json.JSONDecodeError:
-                    continue
-        return obj, new_sid
-
-    def call(tool, args):
-        obj, _ = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                       "params": {"name": tool, "arguments": args}}, sid.get("id"))
-        if obj is None:
-            raise RuntimeError("respuesta vacía del MCP")
-        if "error" in obj:
-            raise RuntimeError(str(obj["error"]))
-        res = obj["result"]
-        if isinstance(res, dict) and "structuredContent" in res:
-            return res["structuredContent"]
-        txt = "".join(c.get("text", "") for c in res.get("content", []))
-        try:
-            return _json.loads(txt)
-        except Exception:
-            return txt
-
-    def handshake():
-        obj, s = post({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                       "params": {"protocolVersion": "2024-11-05", "capabilities": {},
-                                  "clientInfo": {"name": "cartera", "version": "1.0"}}})
-        sid["id"] = s
-        post({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid.get("id"))
-        return sid.get("id")
-
-    handshake()
-    acc = call("get_accounts", {"displayMode": "compact"})
-    cuentas = acc.get("accounts", acc if isinstance(acc, list) else [])
-    ledger, names = [], {}
-    for a in cuentas:
-        names[a["id"]] = a.get("name")
-        try:
-            r = call("search_activities", {"accountId": a["id"], "pageSize": 500})
-        except Exception:
-            continue
-        for x in r.get("activities", []):
-            ledger.append({
-                "id": x.get("id"), "accountId": a["id"], "account": a.get("name"),
-                "date": x.get("date"), "type": x.get("activityType"),
-                "symbol": x.get("symbol"), "assetId": x.get("assetId"),
-                "qty": x.get("quantity"), "unitPrice": x.get("unitPrice"),
-                "amount": x.get("amount"), "fee": x.get("fee"),
-                "currency": x.get("currency"), "notes": x.get("notes"),
-            })
-    if not ledger:
-        raise RuntimeError("el MCP no devolvió operaciones")
-    ledger.sort(key=lambda x: (x["date"] or "", x["account"]))
-    _json.dump({"exported_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "accounts": names, "activities": ledger},
-               open(dest, "w"), ensure_ascii=False, indent=1)
-    # liquidez real por cuenta
-    try:
-        cb = call("get_cash_balances", {})
-        def ccy_real(c):
-            saldos = [b for b in c.get("balances", []) if abs(b.get("amount") or 0) > 0.01]
-            return saldos[0]["currency"] if saldos else c.get("accountCurrency")
-
-        cash = [{"account": c.get("accountName"), "ccy": ccy_real(c),
-                 "amount": round(c.get("totalAccountCurrency") or 0, 2),
-                 "eur": round(c.get("totalBaseCurrency") or 0, 2)}
-                for c in cb.get("accounts", []) if abs(c.get("totalBaseCurrency") or 0) > 0.01]
-        _json.dump({"accounts": cash}, open(os.path.join(DATA, "cash.json"), "w"), ensure_ascii=False, indent=1)
-    except Exception:
-        pass
-    _json.dump({"url": mcp_url, "token": token}, open(os.path.join(DATA, "source.json"), "w"))
-    return len(ledger)

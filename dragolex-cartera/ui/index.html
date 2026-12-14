@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="es">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1220">
+  <title>Cartera</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Arimo:wght@400;500;600;700&amp;family=DM+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/ui/imports/hugeicons/icons.css">
+  <link rel="stylesheet" href="/ui/styles.css">
+</head>
+
+<body>
+  <header class="hd">
+    <div>
+      <h1 id="hdtitle">Patrimonio</h1>
+      <div class="stamp" id="stamp">cargando…</div>
+    </div>
+    <div class="spacer"></div>
+    <button class="iconbtn" onclick="openAdd()" title="Añadir datos"><i class="hgi-stroke hgi-add-01"></i></button>
+    <button class="iconbtn" onclick="openAccounts()" title="Cuentas"><i class="hgi-stroke hgi-wallet-01"></i></button>
+    <button class="iconbtn" id="ref" onclick="load(1)" title="Actualizar"><i class="hgi-stroke hgi-refresh"></i></button>
+  </header>
+  <nav>
+    <a href="#" class="on" data-v="patrimonio" title="Patrimonio" aria-label="Patrimonio" onclick="go('patrimonio');return false"><i class="ic hgi-stroke hgi-pie-chart"></i></a>
+    <a href="#" data-v="cartera" title="Cartera" aria-label="Cartera" onclick="go('cartera');return false"><i class="ic hgi-stroke hgi-briefcase-01"></i></a>
+    <a href="#" data-v="ajustes" title="Ajustes" aria-label="Ajustes" onclick="openAjustes();return false"><i class="ic hgi-stroke hgi-settings-02"></i></a>
+  </nav>
+
+
+  <main>
+    <section class="view on" id="v-patrimonio"></section>
+    <section class="view" id="v-cartera"></section>
+    <section class="view" id="v-add"></section>
+    <section class="view" id="v-cuentas"></section>
+    <section class="view" id="v-ajustes"></section>
+  </main>
+
+  <div class="sheet" id="sheet">
+    <div class="sheetbox">
+      <h3>Nuevo apunte</h3>
+      <div class="tipos" id="tipos"></div>
+      <div class="fld"><label>Fecha</label><input type="date" id="f_date"></div>
+      <div class="fld"><label>Cuenta</label><select id="f_acc" onchange="accCurrency()"></select></div>
+      <div class="fld" id="f_sym_wrap"><label>Activo</label><input id="f_sym" list="sym_list" placeholder="NVDA">
+        <datalist id="sym_list"></datalist>
+      </div>
+      <div class="two" id="f_qty_wrap">
+        <div class="fld"><label>Cantidad</label><input id="f_qty" inputmode="decimal"></div>
+        <div class="fld"><label>Precio</label><input id="f_px" inputmode="decimal"></div>
+      </div>
+      <div class="fld" id="f_amt_wrap"><label>Importe</label><input id="f_amt" inputmode="decimal"></div>
+      <div class="two">
+        <div class="fld"><label>Comisión</label><input id="f_fee" inputmode="decimal" placeholder="0"></div>
+        <div class="fld"><label>Divisa</label><input id="f_ccy" value="EUR"></div>
+      </div>
+      <div class="fld"><label>Notas</label><input id="f_notes" placeholder="opcional"></div>
+      <div class="err" id="f_err"></div>
+      <div class="sheetbtns"><button class="ghost" onclick="hideSheet()">Cancelar</button>
+        <button onclick="saveActivity()">Guardar</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/ui/app.js"></script>
+</body>
+
+</html>

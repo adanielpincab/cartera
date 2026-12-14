@@ -1,10 +1,12 @@
 FROM python:3.12-slim
 
 WORKDIR /app
-RUN pip install --no-cache-dir fastapi==0.115.* "uvicorn[standard]==0.32.*"
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py portfolio.py ./
-COPY static ./static
+COPY app.py portfolio.py accounts.py instruments.py settings.py finnhub.py history.py ./
+COPY i18n ./i18n
+COPY ui ./ui
 RUN mkdir -p /app/data
 
 ENV PORT=5099 PRICE_TTL=300 PYTHONUNBUFFERED=1

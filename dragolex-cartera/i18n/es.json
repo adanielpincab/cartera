@@ -1,0 +1,28 @@
+{
+  "types": {
+    "BUY": ["compra"],
+    "SELL": ["venta"],
+    "DIVIDEND": ["dividendo"],
+    "DEPOSIT": ["aportación"],
+    "WITHDRAWAL": ["retirada"],
+    "FEE": ["comisión"],
+    "INTEREST": ["interés"],
+    "CREDIT": ["ingreso"],
+    "TAX": ["impuesto"],
+    "TRANSFER_IN": ["traspaso entrada"],
+    "TRANSFER_OUT": ["traspaso salida"],
+    "BONUS_BUY": ["compra regalada", "saveback"]
+  },
+  "columns": {
+    "date": ["fecha"],
+    "account": ["cuenta"],
+    "type": ["tipo"],
+    "symbol": ["símbolo", "activo"],
+    "qty": ["cantidad"],
+    "unitPrice": ["precio"],
+    "amount": ["importe"],
+    "fee": ["comisión"],
+    "currency": ["divisa", "moneda"],
+    "notes": ["notas"]
+  }
+}

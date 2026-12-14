@@ -1,6 +1,12 @@
 __pycache__/
 *.pyc
 .DS_Store
-dragolex-cartera/data/*.json
-dragolex-cartera/data/*.backup.json
-dragolex-cartera/static/index.old.html
+dragolex-cartera/data/*
+dragolex-cartera/src
+dragolex-cartera/ui/index.old.html
+.vscode
+
+# python venv
+uv.lock
+pyproject.toml
+.python-version
